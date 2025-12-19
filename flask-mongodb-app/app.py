@@ -5,9 +5,8 @@ import os
 
 app = Flask(__name__)
 
-# MongoDB connection setup
-# Using environment variables for the connection string
-# This allows us to easily switch between local dev and kubernetes deployment
+# grab mongo URI from env vars - this way it works both locally and in k8s
+# defaults to localhost for local testing
 mongo_uri = os.environ.get("MONGODB_URI", "mongodb://localhost:27017/")
 client = MongoClient(mongo_uri)
 
@@ -16,19 +15,20 @@ collection = db.data
 
 @app.route('/')
 def index():
-    # simple welcome endpoint with current timestamp
+    # just a simple health check endpoint
     return f"Welcome to the Flask app! The current time is: {datetime.now()}"
 
 @app.route('/data', methods=['GET', 'POST'])
 def data():
     if request.method == 'POST':
-        # insert data into mongodb
+        # got a POST, so insert the json into mongo
         data = request.get_json()
         collection.insert_one(data)
         return jsonify({"status": "Data inserted"}), 201
     
     elif request.method == 'GET':
-        # fetch all documents, exclude the mongo _id field
+        # GET request - pull everything from the collection
+        # excluding _id because it's not JSON serializable
         data = list(collection.find({}, {"_id": 0}))
         return jsonify(data), 200
 

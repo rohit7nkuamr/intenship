@@ -3,7 +3,8 @@ kind: Service
 metadata:
   name: flask-service
 spec:
-  # NodePort to make the app accessible from local machine
+  # went with NodePort so I can hit it from my browser
+  # port 30000 is easy to remember
   type: NodePort
   selector:
     app: flask-app

@@ -3,8 +3,8 @@ kind: Service
 metadata:
   name: mongodb-service
 spec:
-  # ClusterIP makes mongodb accessible only within the cluster
-  # this is what we want for security - no external access to db
+  # using ClusterIP here so mongo isn't exposed outside the cluster
+  # only the flask pods need to talk to it anyway
   type: ClusterIP
   selector:
     app: mongodb

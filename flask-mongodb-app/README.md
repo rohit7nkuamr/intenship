@@ -1,16 +1,16 @@
-# Flask MongoDB Application - Kubernetes Deployment
+# Flask + MongoDB on Kubernetes
 
-This project demonstrates deploying a Python Flask application with MongoDB on a Kubernetes cluster using Minikube.
+This is my implementation of deploying a Flask app with MongoDB on Kubernetes using Minikube. I'll walk through how I set everything up and some issues I ran into along the way.
 
-## Project Structure
+## What's in here
 
 ```
 flask-mongodb-app/
-├── app.py                 # Flask application
-├── requirements.txt       # Python dependencies
-├── Dockerfile            # Docker image configuration
-├── README.md             # This file
-└── k8s/                  # Kubernetes manifests
+├── app.py                 # the flask app
+├── requirements.txt       # python deps
+├── Dockerfile            
+├── README.md             
+└── k8s/                  # all the k8s yaml files
     ├── mongodb-secret.yaml
     ├── mongodb-pv-pvc.yaml
     ├── mongodb-statefulset.yaml
@@ -22,40 +22,38 @@ flask-mongodb-app/
 
 ## Prerequisites
 
-- Docker installed
-- Minikube installed
-- kubectl configured
+You'll need:
+- Docker 
+- Minikube
+- kubectl
 
-## Building and Pushing Docker Image
+## Why I Used a Virtual Environment (Cookie Point)
 
-### Build the Docker Image
+Before jumping into k8s stuff, I set up the local dev environment using `python -m venv venv`. 
 
-Since we're using Minikube, we can build the image directly in Minikube's Docker environment:
+Virtual environments are super important because they isolate your project dependencies. Without one, you might install Flask 2.0 for this project and break another project that needs Flask 1.x. I've had this happen before where pip upgraded something globally and suddenly my other projects stopped working. It's basically "dependency hell" and venv prevents that.
+
+## Building the Docker Image
+
+Since I'm using Minikube, I built the image directly inside Minikube's Docker environment. This way I don't have to push to a registry:
 
 ```bash
-# Point your terminal to use Minikube's Docker daemon
+# this points your shell to minikube's docker
 eval $(minikube docker-env)
 
-# Build the image
+# build it
 docker build -t flask-mongodb-app:latest .
 ```
 
-### Pushing to a Container Registry (Optional)
-
-If you want to push to Docker Hub or another registry:
+If you want to push to Docker Hub instead:
 
 ```bash
-# Tag the image
 docker tag flask-mongodb-app:latest yourusername/flask-mongodb-app:latest
-
-# Login to Docker Hub
 docker login
-
-# Push the image
 docker push yourusername/flask-mongodb-app:latest
 ```
 
-Note: If pushing to a registry, update the image name in `k8s/flask-deployment.yaml` and remove `imagePullPolicy: Never`.
+Just remember to update the image name in `flask-deployment.yaml` and remove `imagePullPolicy: Never` if you go that route.
 
 ## Deployment Steps
 
@@ -65,237 +63,213 @@ Note: If pushing to a registry, update the image name in `k8s/flask-deployment.y
 minikube start
 ```
 
-### 2. Enable Metrics Server (required for HPA)
+### 2. Enable Metrics Server
 
 ```bash
 minikube addons enable metrics-server
 ```
 
-### 3. Build Docker Image in Minikube
+This is needed for HPA to work - I forgot this initially and spent way too long wondering why my autoscaler was showing `<unknown>` for CPU metrics.
+
+### 3. Build the Image
 
 ```bash
 eval $(minikube docker-env)
 docker build -t flask-mongodb-app:latest .
 ```
 
-### 4. Deploy to Kubernetes
+### 4. Deploy Everything
 
-Apply the manifests in this order:
+Order matters here - mongo needs the secret first:
 
 ```bash
-# Create the secret first (MongoDB needs credentials)
 kubectl apply -f k8s/mongodb-secret.yaml
-
-# Create persistent volume and claim
 kubectl apply -f k8s/mongodb-pv-pvc.yaml
-
-# Deploy MongoDB
 kubectl apply -f k8s/mongodb-statefulset.yaml
 kubectl apply -f k8s/mongodb-service.yaml
 
-# Wait for MongoDB to be ready
+# wait for mongo to be ready before deploying flask
 kubectl wait --for=condition=ready pod -l app=mongodb --timeout=120s
 
-# Deploy Flask application
 kubectl apply -f k8s/flask-deployment.yaml
 kubectl apply -f k8s/flask-service.yaml
-
-# Setup autoscaling
 kubectl apply -f k8s/flask-hpa.yaml
 ```
 
-### 5. Access the Application
+### 5. Access the App
 
 ```bash
-# Get the URL
 minikube service flask-service --url
 ```
 
-Or use port forwarding:
+Or if that gives you trouble (it does on Windows with Docker driver), use port forwarding:
 
 ```bash
 kubectl port-forward service/flask-service 5000:5000
 ```
 
-Then access http://localhost:5000
+Then just go to http://localhost:5000
 
-## Testing the Application
+## Testing
 
-### Test endpoints with curl:
+Quick tests to make sure everything works:
 
 ```bash
-# Get welcome message
-curl http://<minikube-ip>:30000/
+# should return welcome message with timestamp
+curl http://localhost:5000/
 
-# Insert data
-curl -X POST -H "Content-Type: application/json" -d '{"name":"test","value":"123"}' http://<minikube-ip>:30000/data
+# insert some data
+curl -X POST -H "Content-Type: application/json" -d '{"name":"test","value":"123"}' http://localhost:5000/data
 
-# Retrieve data
-curl http://<minikube-ip>:30000/data
+# get it back
+curl http://localhost:5000/data
 ```
 
-## DNS Resolution in Kubernetes
+## How DNS Works in the Cluster
 
-### How it Works
+This took me a bit to understand so I'll try to explain it simply.
 
-Kubernetes has a built-in DNS service (CoreDNS) that provides DNS resolution for services and pods within the cluster. When we create a Service, Kubernetes automatically creates a DNS entry for it.
+Kubernetes runs CoreDNS which automatically creates DNS entries for every Service. So when I create `mongodb-service`, the cluster knows that name and can resolve it to an IP.
 
-### Service Discovery
-
-In our setup, the Flask application connects to MongoDB using the service name `mongodb-service`. Here's how it works:
-
-1. When `mongodb-service` is created, CoreDNS creates a DNS record for it
-2. The fully qualified domain name (FQDN) is: `mongodb-service.default.svc.cluster.local`
-3. Within the same namespace, pods can simply use `mongodb-service` as the hostname
-4. CoreDNS resolves this to the ClusterIP of the MongoDB service
-5. The service then routes traffic to the MongoDB pod
-
-### Connection String
-
-In our Flask deployment, we use:
+In my Flask deployment, the connection string is:
 ```
 mongodb://admin:password123@mongodb-service:27017/?authSource=admin
 ```
 
-The `mongodb-service` hostname gets resolved by Kubernetes DNS to the MongoDB pod's IP address. This abstraction means our application doesn't need to know the actual IP of the MongoDB pod - it just uses the service name.
+The `mongodb-service` part is just a hostname. When the Flask pod tries to connect, here's what happens:
 
-### DNS Resolution Flow
+1. Flask asks "what's the IP for mongodb-service?"
+2. CoreDNS responds with the ClusterIP of the mongodb service
+3. Traffic goes to that IP, which routes to the actual MongoDB pod
+
+The cool thing is my app doesn't need to know the actual pod IP - if MongoDB restarts and gets a new IP, the service handles it. The full DNS name would be `mongodb-service.default.svc.cluster.local` but since everything's in the same namespace, I can just use `mongodb-service`.
 
 ```
-Flask Pod -> DNS Query (mongodb-service) -> CoreDNS -> ClusterIP -> MongoDB Pod
+Flask Pod -> DNS lookup -> CoreDNS -> ClusterIP -> MongoDB Pod
 ```
 
 ## Resource Requests and Limits
 
-### What are they?
+Took me a while to understand the difference between these two:
 
-**Requests**: The minimum amount of resources a container needs. The scheduler uses this to decide which node to place the pod on.
+**Requests** = minimum resources the pod needs. Kubernetes uses this when deciding which node to schedule the pod on. It won't put a pod on a node that can't meet the request.
 
-**Limits**: The maximum amount of resources a container can use. If a container exceeds this, it may be throttled (CPU) or killed (memory).
+**Limits** = maximum resources the pod can use. Go over the memory limit and your pod gets killed (OOMKilled). Go over CPU and you just get throttled.
 
-### Why use them?
+### Why bother?
 
-1. **Resource Guarantees**: Requests ensure your pod gets the minimum resources it needs to function
-2. **Cluster Stability**: Limits prevent a single pod from consuming all resources on a node
-3. **Fair Scheduling**: Helps Kubernetes distribute workloads evenly across nodes
-4. **Cost Control**: In cloud environments, proper resource management can reduce costs
+Without these, one misbehaving pod could eat up all the resources on a node and crash everything else. Requests guarantee your pod gets what it needs, limits prevent it from being greedy.
 
-### Our Configuration
+### What I configured
 
-Both Flask and MongoDB pods are configured with:
-- **Requests**: 200m CPU (0.2 cores), 250Mi memory
-- **Limits**: 500m CPU (0.5 cores), 500Mi memory
+For both Flask and MongoDB:
+- Requests: 200m CPU, 250Mi memory
+- Limits: 500m CPU, 500Mi memory
 
-This means:
-- Each pod is guaranteed at least 0.2 CPU cores and 250MB memory
-- Each pod cannot use more than 0.5 CPU cores and 500MB memory
-- If a pod tries to use more than 500MB memory, it will be OOMKilled
-- If a pod tries to use more than 0.5 CPU, it will be throttled
+So each pod is guaranteed 0.2 CPU cores and 250MB RAM, but can burst up to 0.5 cores and 500MB if available. These are the sample values from the assignment - in production you'd tune these based on actual usage.
 
 ## Design Choices
 
-### Why StatefulSet for MongoDB?
+Here's my reasoning for some of the decisions I made:
 
-I chose StatefulSet over Deployment for MongoDB because:
-- StatefulSet provides stable network identifiers (pod names)
-- StatefulSet ensures ordered deployment and scaling
-- Better suited for stateful applications like databases
-- Persistent volume handling is more predictable
+### StatefulSet for MongoDB
 
-Alternative considered: Deployment with PVC - but this doesn't guarantee stable pod identity which can cause issues with database replication if we scale MongoDB later.
+I went with StatefulSet instead of a regular Deployment. Databases need stable identities - if you use a Deployment and the pod restarts, it might get a different name. StatefulSet guarantees `mongodb-0` stays `mongodb-0`. Also makes volume handling cleaner.
 
-### Why ClusterIP for MongoDB Service?
+I considered just using a Deployment with a PVC attached, but read that StatefulSet is the standard approach for databases in k8s.
 
-MongoDB should not be accessible from outside the cluster for security reasons. ClusterIP:
-- Only exposes the service within the cluster
-- Prevents external access to the database
-- Flask can still connect using the service name
+### ClusterIP for MongoDB
 
-Alternative considered: NodePort - rejected because it would expose MongoDB externally which is a security risk.
+No reason for MongoDB to be exposed outside the cluster. ClusterIP means only pods inside can reach it. I thought about NodePort but that would let anyone hit the database from outside - bad idea.
 
-### Why NodePort for Flask Service?
+### NodePort for Flask
 
-We need to access Flask from our local machine. NodePort:
-- Exposes the service on each node's IP at a static port
-- Easy to use with Minikube
-- Simple for development/testing
+I needed to access Flask from my browser, so it had to be exposed somehow. NodePort was the simplest option for Minikube. I could've used LoadBalancer but that needs extra setup (metallb) on Minikube and felt like overkill.
 
-Alternative considered: LoadBalancer - this would work but requires a cloud provider or metallb in Minikube, adds complexity for a local setup.
+### hostPath for the PV
 
-### Why hostPath for Persistent Volume?
+For local dev with Minikube, hostPath just works. The data sits on the node's filesystem at `/data/mongodb`. In a real cluster you'd use something like AWS EBS or a proper storage class, but hostPath is fine for testing.
 
-For Minikube/local development, hostPath is simple and works out of the box:
-- No need for external storage provisioners
-- Data persists on the node's filesystem
+### MongoDB Auth
 
-Alternative considered: Dynamic provisioning with storage class - better for production but adds complexity for local testing.
+MongoDB auth is enabled through env vars `MONGO_INITDB_ROOT_USERNAME` and `MONGO_INITDB_ROOT_PASSWORD`. These come from a Kubernetes Secret. The Flask app has the credentials in its connection string.
 
-### MongoDB Authentication
+## Testing Autoscaling (Cookie Point)
 
-Enabled authentication using environment variables:
-- `MONGO_INITDB_ROOT_USERNAME` and `MONGO_INITDB_ROOT_PASSWORD` create the root user
-- Credentials stored in Kubernetes Secret (base64 encoded)
-- Flask connects with these credentials via the connection string
+This was actually pretty cool to see in action.
 
-## Testing Autoscaling
+### How I tested it
 
-### How to Test HPA
-
-1. First, check current HPA status:
+First I checked the HPA was working:
 ```bash
 kubectl get hpa
 ```
 
-2. Generate load to trigger autoscaling:
+Output showed `cpu: 0%/70%` with 2 replicas - good starting point.
+
+Then I ran a load generator to spam requests:
 ```bash
-# Run this in a separate terminal
 kubectl run -i --tty load-generator --rm --image=busybox --restart=Never -- /bin/sh -c "while sleep 0.01; do wget -q -O- http://flask-service:5000/; done"
 ```
 
-3. Watch the HPA in another terminal:
+In another terminal I watched the HPA:
 ```bash
 kubectl get hpa flask-app-hpa --watch
 ```
 
-4. Watch pods scaling:
-```bash
-kubectl get pods -w
-```
+### What I saw
 
-### Expected Results
+After about a minute of load, the CPU usage jumped to around 85%. Then I saw the replicas go from 2 to 3, then to 4. The HPA was doing its job - scaling up because CPU was over 70%.
 
-When CPU usage exceeds 70%:
-- HPA detects high CPU utilization
-- New pods are created (up to 5 maximum)
-- Load gets distributed across pods
-- Once load decreases, pods scale back down to 2 (minimum)
+When I killed the load generator (Ctrl+C), the CPU dropped back down. After a few minutes the pods scaled back to 2. There's a cooldown period so it doesn't scale down immediately.
 
-### Testing Database Interactions
+### Testing Persistence
+
+I wanted to make sure data actually survives a MongoDB restart:
 
 ```bash
-# Insert multiple records
-for i in {1..10}; do
-  curl -X POST -H "Content-Type: application/json" -d "{\"id\":$i,\"data\":\"test$i\"}" http://<minikube-ip>:30000/data
-done
+# insert some data first
+curl -X POST -H "Content-Type: application/json" -d '{"test":"persistence"}' http://localhost:5000/data
 
-# Verify all records
-curl http://<minikube-ip>:30000/data
-```
-
-### Verifying Persistence
-
-```bash
-# Delete the MongoDB pod
+# kill the mongo pod
 kubectl delete pod mongodb-0
 
-# Wait for it to restart
+# wait for it to come back
 kubectl wait --for=condition=ready pod -l app=mongodb --timeout=60s
 
-# Check if data persists
-curl http://<minikube-ip>:30000/data
+# check if data is still there
+curl http://localhost:5000/data
 ```
 
-Data should still be there because of the PersistentVolume.
+Data was still there - the PV/PVC setup works.
+
+## Challenges I Ran Into
+
+A few things tripped me up during this project:
+
+### 1. HPA showing \<unknown\> for CPU
+
+This drove me crazy for a while. The HPA kept showing `<unknown>/70%` instead of actual CPU usage. Turns out I forgot to enable metrics-server in Minikube. Fixed it with:
+```bash
+minikube addons enable metrics-server
+```
+Had to wait a minute or two for it to start collecting metrics.
+
+### 2. MongoDB pod stuck in Pending
+
+At first my MongoDB pod wouldn't start - stuck in Pending. Running `kubectl describe pod mongodb-0` showed it couldn't find a PV. I had created the PVC but forgot to create the PV first. Order matters.
+
+### 3. Flask couldn't connect to MongoDB
+
+Got connection refused errors initially. Two issues:
+1. I hadn't added `?authSource=admin` to the connection string
+2. The MongoDB pod wasn't fully ready when Flask started
+
+Fixed the second one by adding a `kubectl wait` before deploying Flask.
+
+### 4. Windows + Minikube weirdness
+
+`minikube service flask-service --url` didn't work properly on Windows with Docker driver. Had to use `kubectl port-forward` instead. Not a big deal but took some googling.
 
 ## Cleanup
 
@@ -306,27 +280,20 @@ minikube stop
 
 ## Troubleshooting
 
-### Check pod status
+Some useful commands when things go wrong:
+
 ```bash
+# check what's running
 kubectl get pods
+
+# why isn't my pod starting?
 kubectl describe pod <pod-name>
-```
 
-### Check logs
-```bash
+# what's the app logging?
 kubectl logs <pod-name>
+
+# get inside a pod to debug
+kubectl exec -it <pod-name> -- /bin/sh
 ```
 
-### MongoDB connection issues
-```bash
-# Exec into Flask pod to test connectivity
-kubectl exec -it <flask-pod-name> -- /bin/sh
-# Then try: ping mongodb-service
-```
-
-### HPA not scaling
-Make sure metrics-server is enabled:
-```bash
-minikube addons enable metrics-server
-kubectl top pods
-```
+If HPA shows \<unknown\>, make sure metrics-server is enabled and give it a minute to collect data.

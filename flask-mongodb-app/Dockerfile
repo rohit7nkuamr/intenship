@@ -1,18 +1,15 @@
-# using python 3.9 slim image to keep the container lightweight
+# went with python slim to keep image size down
 FROM python:3.9-slim
 
 WORKDIR /app
 
-# copy requirements first for better layer caching
+# copying requirements separately so docker caches this layer
+# saves time when rebuilding after code changes
 COPY requirements.txt .
-
 RUN pip install --no-cache-dir -r requirements.txt
 
-# copy application code
 COPY app.py .
 
-# expose port 5000 for the flask app
 EXPOSE 5000
 
-# run the application
 CMD ["python", "app.py"]
